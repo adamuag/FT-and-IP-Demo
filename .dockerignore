@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+.vscode
+.idea
+.env
+.streamlit/secrets.toml
+matlabCode
+test_*.py
