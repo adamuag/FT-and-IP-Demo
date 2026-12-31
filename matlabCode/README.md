@@ -33,4 +33,5 @@ PNG, JPEG, TIFF, BMP, MAT, and numeric NPY files are accepted. MAT files load th
 ```matlab
 cd('h:\bak\sample_app\matlabCode')
 run('testImageProcessing.m')
+results = runtests('ImageProcessingFunctionsTest')  % full unit test suite
 ```

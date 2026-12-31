@@ -24,3 +24,13 @@ The sidebar accepts PNG, JPEG, and numeric, finite, real-valued NPY arrays. Supp
 Processing uses the active slice, normalized to `[0, 1]`; constant-valued inputs become zero. RGB images are converted to luminance for all frequency and intensity operations, regardless of the preview toggle. Frequency radii and widths are measured in discrete FFT bins. Spatial and frequency comparisons use the same 3 by 3 kernel and periodic boundary conditions.
 
 Run the numerical checks with `python -m unittest test_image_processing`.
+
+## Pull request checks
+
+[`.github/workflows/pull-request.yml`](.github/workflows/pull-request.yml) runs on every pull request:
+
+- Python and MATLAB tests. Private repositories need an `MLM_LICENSE_TOKEN` Actions secret for MATLAB.
+- Each new Python or MATLAB function must be used by a test. For code that cannot be unit tested, add `no-test-required` in a comment on the line that declares the function.
+- The Dockerfile must copy every local module the app imports, pass lint, build, and run the app.
+
+To block merging on failures, require the `PR checks passed` status check in the branch protection settings.

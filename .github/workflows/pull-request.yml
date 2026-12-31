@@ -1,0 +1,104 @@
+name: Pull request checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -v
+
+  matlab-tests:
+    name: MATLAB tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Only needed for private repositories; public ones are licensed automatically.
+      MLM_LICENSE_TOKEN: ${{ secrets.MLM_LICENSE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: matlab-actions/setup-matlab@v2
+        with:
+          release: R2026a
+          products: Image_Processing_Toolbox
+          cache: true
+      - uses: matlab-actions/run-tests@v2
+        with:
+          source-folder: matlabCode
+          select-by-folder: matlabCode
+
+  new-function-tests:
+    name: New functions have tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # HEAD^1 of the pull request merge commit is the target branch.
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python .github/scripts/pr_checks.py new-functions --base HEAD^1
+
+  dockerfile:
+    name: Dockerfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check for required Dockerfile changes
+        run: python .github/scripts/pr_checks.py dockerfile --base HEAD^1
+      - name: Lint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      - name: Build image
+        run: docker build -t image-processing-lab:pr .
+      - name: Run the app inside the image
+        run: >
+          docker run --rm image-processing-lab:pr python -c
+          "from streamlit.testing.v1 import AppTest;
+          app = AppTest.from_file('app.py', default_timeout=120).run();
+          assert not app.exception, app.exception"
+      - name: Check the server health endpoint
+        run: |
+          docker run -d --name app -p 8501:8501 image-processing-lab:pr
+          if ! curl --fail --silent --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8501/_stcore/health; then
+            docker logs app
+            exit 1
+          fi
+
+  pr-checks:
+    name: PR checks passed
+    if: always()
+    needs: [python-tests, matlab-tests, new-function-tests, dockerfile]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any check failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
