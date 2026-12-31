@@ -1,383 +1,851 @@
 classdef ImageProcessingApp < matlab.apps.AppBase
+    % MATLAB version of the Streamlit Image Processing Lab (without its documentation page).
+
     properties (Access=public)
         UIFigure matlab.ui.Figure
         Nav matlab.ui.control.ListBox
-        UploadButton matlab.ui.control.Button
-        GrayscaleSwitch matlab.ui.control.Switch
-        FrameSlider matlab.ui.control.Slider
-        SliceSlider matlab.ui.control.Slider
-        InfoLabel matlab.ui.control.Label
-        MainPanel matlab.ui.container.Panel
+    end
+
+    properties (Access=private)
         Data
-        ImageName char = 'Synthetic sample'
+        ImageName char = 'Sample: camera'
         Preview
         Active
         Timer
+        Side struct = struct()
+        Page
     end
 
     methods (Access=public)
         function app = ImageProcessingApp
             app.createComponents();
             app.loadDefault();
-            app.updateNavigation();
             app.UIFigure.Visible='on';
         end
 
         function delete(app)
-            if isa(app.Timer,'timer') && isvalid(app.Timer), stop(app.Timer); delete(app.Timer); end
-            delete(app.UIFigure);
+            app.stopAnimation();
+            if ~isempty(app.UIFigure) && isvalid(app.UIFigure), delete(app.UIFigure); end
+        end
+
+        function openFile(app,file)  % no-test-required: covered by the app UI test
+            data=ImageProcessingFunctions.loadImage(file);
+            [~,name,ext]=fileparts(file);
+            app.setImage(data,[name ext]);
         end
     end
 
     methods (Access=private)
-        function createComponents(app)
-            app.UIFigure=uifigure('Name','MATLAB Image Processing Lab','Position',[100 100 1180 760]);
+        %% Window, sidebar and image selection
+        function createComponents(app)  % no-test-required: UI only
+            app.UIFigure=uifigure('Name','MATLAB Image Processing Lab','Position',[80 60 1280 800],'Visible','off');
             app.UIFigure.CloseRequestFcn=@(~,~) delete(app);
-            grid=uigridlayout(app.UIFigure,[1 2]); grid.ColumnWidth={220,'1x'}; grid.Padding=[8 8 8 8];
-            sidebar=uipanel(grid,'Title','Navigation','Scrollable','on'); sidebar.Layout.Row=1; sidebar.Layout.Column=1;
-            sgrid=uigridlayout(sidebar,[11 1]); sgrid.RowHeight={'fit','fit','fit','fit','fit','fit','fit','fit','fit','fit','1x'};
-            app.Nav=uilistbox(sgrid,'Items',{'Fourier filtering','Fourier intuition','Intensity & filtering','Segmentation','Documentation'},'Value','Fourier filtering');
-            app.Nav.ValueChangedFcn=@(~,~) app.updateNavigation(); app.Nav.Layout.Row=1;
-            app.UploadButton=uibutton(sgrid,'Text','Upload image or array');
-            app.UploadButton.ButtonPushedFcn=@(~,~) app.uploadImage();
-            app.UploadButton.Layout.Row=2;
-            app.InfoLabel=uilabel(sgrid,'Text',''); app.InfoLabel.Layout.Row=3;
-            uilabel(sgrid,'Text','Display 3D/4D slices');
-            app.FrameSlider=uislider(sgrid,'Limits',[1 2],'Value',1,'Visible','off');
-            app.FrameSlider.ValueChangedFcn=@(~,~) app.refreshActive();
-            app.FrameSlider.Layout.Row=5;
-            app.SliceSlider=uislider(sgrid,'Limits',[1 2],'Value',1,'Visible','off');
-            app.SliceSlider.ValueChangedFcn=@(~,~) app.refreshActive();
-            app.SliceSlider.Layout.Row=6;
-            uilabel(sgrid,'Text','RGB as grayscale');
-            app.GrayscaleSwitch=uiswitch(sgrid,'Items',{'Off','On'},'Value','Off');
-            app.GrayscaleSwitch.ValueChangedFcn=@(~,~) app.refreshActive();
-            app.GrayscaleSwitch.Layout.Row=8;
-            app.MainPanel=uipanel(grid,'BorderType','none'); app.MainPanel.Layout.Row=1; app.MainPanel.Layout.Column=2;
+            grid=uigridlayout(app.UIFigure,[1 2]); grid.ColumnWidth={230,'1x'}; grid.RowHeight={'1x'};
+            side=uigridlayout(grid,[13 1],'Scrollable','on','Padding',[4 4 4 4]);
+            side.RowHeight=repmat({'fit'},1,13); side.RowHeight{2}=100;
+            uilabel(side,'Text','Image Processing Lab','FontSize',17,'FontWeight','bold');
+            app.Nav=uilistbox(side,'Items',{'Fourier filtering','Fourier intuition','Intensity & filtering'}, ...
+                'Value','Fourier filtering','Tag','nav','ValueChangedFcn',@(~,~) app.showPage());
+            uibutton(side,'Text','Upload image or array','Tag','upload','ButtonPushedFcn',@(~,~) app.chooseFile());
+            app.Side.name=uilabel(side,'Text','','WordWrap','on');
+            app.Side.info=uilabel(side,'Text','','WordWrap','on','Tag','info');
+            app.Side.layout=uidropdown(side,'Items',{'Color (Y, X, C)','Volume (Z, Y, X)'},'Tag','layout', ...
+                'ValueChangedFcn',@(~,~) app.refreshImage());
+            app.Side.frameLabel=uilabel(side,'Text','Frame (T): 0');
+            app.Side.frame=uislider(side,'Limits',[0 1],'Tag','frame','ValueChangedFcn',@(~,~) app.refreshImage());
+            app.Side.sliceLabel=uilabel(side,'Text','Slice (Z): 0');
+            app.Side.slice=uislider(side,'Limits',[0 1],'Tag','slice','ValueChangedFcn',@(~,~) app.refreshImage());
+            app.Side.gray=uicheckbox(side,'Text','Display RGB as grayscale','Tag','grayscale', ...
+                'ValueChangedFcn',@(~,~) app.refreshImage());
+            app.Side.note=uilabel(side,'Text','Frequency and intensity operations use grayscale luminance.','WordWrap','on');
+            app.Page=uipanel(grid,'BorderType','none');
         end
 
-        function loadDefault(app)
-            candidates={fullfile(matlabroot,'toolbox','images','imdata','cameraman.tif'),fullfile(matlabroot,'toolbox','images','imdata','rice.png')};
-            app.Data=[];
-            for k=1:numel(candidates)
-                if exist(candidates{k},'file')
-                    app.Data=imread(candidates{k}); app.ImageName=candidates{k}; break;
-                end
+        function loadDefault(app)  % no-test-required: UI only
+            if exist('cameraman.tif','file')
+                sample=imread('cameraman.tif');
+            else
+                [X,Y]=meshgrid(linspace(-1,1,256));
+                sample=uint8(255*(0.5+0.5*sin(8*pi*X).*cos(6*pi*Y)));
             end
-            if isempty(app.Data)
-                [X,Y]=meshgrid(linspace(-1,1,512)); app.Data=uint8(255*(0.5+0.5*sin(8*pi*X).*cos(6*pi*Y)));
-            end
-            app.refreshActive();
+            app.setImage(sample,'Sample: camera');
         end
 
-        function uploadImage(app)
-            [file,path]=uigetfile({'*.png;*.jpg;*.jpeg;*.tif;*.bmp','Images';'*.mat','MAT workspace';'*.npy','NumPy array'},'Select image or array');
+        function chooseFile(app)  % no-test-required: UI only
+            [file,path]=uigetfile({'*.png;*.jpg;*.jpeg;*.npy;*.tif;*.tiff;*.bmp;*.mat','Images and arrays'}, ...
+                'Select image or array');
             if isequal(file,0), return; end
             try
-                [~,~,ext]=fileparts(file); ext=lower(ext);
-                if strcmp(ext,'.npy')
-                    data=readNPY(fullfile(path,file));
-                elseif strcmp(ext,'.mat')
-                    s=load(fullfile(path,file)); names=fieldnames(s); data=s.(names{1});
-                else
-                    data=imread(fullfile(path,file));
-                end
-                app.Data=data; app.ImageName=file; app.refreshActive();
+                app.openFile(fullfile(path,file));
             catch err
-                uialert(app.UIFigure,err.message,'Image load error');
+                uialert(app.UIFigure,err.message,'Could not load image');
             end
         end
 
-        function refreshActive(app)
-            if isempty(app.Data), return; end
+        function setImage(app,data,name)  % no-test-required: UI only
+            app.Data=data; app.ImageName=name;
+            app.Side.frame.Value=0; app.Side.slice.Value=0;
+            if ImageProcessingFunctions.isColor(data)
+                app.Side.layout.Value='Color (Y, X, C)';
+            else
+                app.Side.layout.Value='Volume (Z, Y, X)';
+            end
+            values=double(data(:));
+            shape=strjoin(string(size(data)),', ');
+            app.Side.name.Text=name;
+            app.Side.info.Text=sprintf('Shape (%s)\nData type %s\nRange %.5g to %.5g',shape,class(data),min(values),max(values));
+            app.refreshImage();
+        end
+
+        function refreshImage(app)  % no-test-required: UI only
             x=app.Data;
+            choice=ndims(x)==3 && any(size(x,3)==[3 4]);
+            app.Side.layout.Visible=choice;
+            frames=0; depth=0;
             if ndims(x)==4
-                app.FrameSlider.Visible='on'; app.FrameSlider.Limits=[1,max(2,size(x,1))]; app.SliceSlider.Visible='on'; app.SliceSlider.Limits=[1,max(2,size(x,2))];
-                f=min(max(round(app.FrameSlider.Value),1),size(x,1)); z=min(max(round(app.SliceSlider.Value),1),size(x,2)); x=x(f,z,:,:); x=squeeze(x);
-            elseif ndims(x)==3 && size(x,3)~=3 && size(x,3)~=4
-                app.FrameSlider.Visible='off'; app.SliceSlider.Visible='on'; app.SliceSlider.Limits=[1,max(2,size(x,1))]; z=min(max(round(app.SliceSlider.Value),1),size(x,1)); x=x(z,:,:); x=squeeze(x);
-            else
-                app.FrameSlider.Visible='off'; app.SliceSlider.Visible='off';
+                frames=size(x,1); depth=size(x,2);
+            elseif ndims(x)==3 && strcmp(app.Side.layout.Value,'Volume (Z, Y, X)')
+                depth=size(x,1);
             end
-            app.Preview=x;
-            if strcmp(app.GrayscaleSwitch.Value,'On') || (ndims(x)==3 && size(x,3)>=3)
-                app.Active=ImageProcessingFunctions.normalize01(ImageProcessingFunctions.toGrayscale(x));
-            else
-                app.Active=ImageProcessingFunctions.normalize01(x);
+            t=app.indexControl(app.Side.frame,app.Side.frameLabel,'Frame (T)',frames);
+            z=app.indexControl(app.Side.slice,app.Side.sliceLabel,'Slice (Z)',depth);
+            if ndims(x)==4
+                x=reshape(x(t+1,z+1,:,:),size(x,3),size(x,4));
+            elseif depth>0
+                x=reshape(x(z+1,:,:),size(x,2),size(x,3));
             end
-            mn=min(app.Data(:)); mx=max(app.Data(:));
-            app.InfoLabel.Text=sprintf('File: %s\nShape: %s\nType: %s\nRange: %.4g to %.4g',app.ImageName,mat2str(size(app.Data)),class(app.Data),mn,mx);
-            app.updateNavigation();
+            color=ImageProcessingFunctions.isColor(x);
+            app.Side.note.Visible=color;
+            app.Active=ImageProcessingFunctions.normalize01(ImageProcessingFunctions.toGrayscale(x));
+            if color && app.Side.gray.Value
+                app.Preview=ImageProcessingFunctions.toGrayscale(x);
+            else
+                app.Preview=x;
+            end
+            app.showPage();
         end
 
-        function updateNavigation(app)
-            delete(app.MainPanel.Children);
+        function index=indexControl(~,slider,label,name,count)  % no-test-required: UI only
+            slider.Visible=count>1; label.Visible=count>0;
+            index=0;
+            if count>1
+                slider.Limits=[0 count-1];
+                index=round(slider.Value); slider.Value=index;
+            end
+            label.Text=sprintf('%s: %d',name,index);
+        end
+
+        function showPage(app)  % no-test-required: UI only
+            app.stopAnimation();
+            delete(app.Page.Children);
             switch app.Nav.Value
                 case 'Fourier filtering', app.buildFourier();
-                case 'Fourier intuition', app.buildFourierIntuition();
-                case 'Intensity & filtering', app.buildIntensity();
-                case 'Segmentation', app.buildSegmentation();
-                otherwise, app.buildDocumentation();
+                case 'Fourier intuition', app.buildIntuition();
+                otherwise, app.buildIntensity();
             end
         end
 
-        function buildFourier(app)
-            panel=uipanel(app.MainPanel,'Title','Fourier filtering','BorderType','none'); panel.Position=[1 1 app.MainPanel.Position(3:4)];
-            g=uigridlayout(panel,[2 4]); g.RowHeight={'fit','1x'}; g.ColumnWidth={'1x','1x','1x','1x'};
-            dd1=uidropdown(g,'Items',{'Low-pass','High-pass','Band-pass'},'Value','Low-pass'); dd1.Layout.Row=1; dd1.Layout.Column=1;
-            dd2=uidropdown(g,'Items',{'Ideal','Gaussian'},'Value','Ideal'); dd2.Layout.Row=1; dd2.Layout.Column=2;
-            s1=uislider(g,'Limits',[1,round(min(size(app.Active))/2)],'Value',30); s1.Layout.Row=1; s1.Layout.Column=3;
-            s2=uislider(g,'Limits',[1,round(min(size(app.Active))/2)],'Value',20); s2.Layout.Row=1; s2.Layout.Column=4;
-            dd1.ValueChangedFcn=@(~,~) app.drawFourier(g); dd2.ValueChangedFcn=@(~,~) app.drawFourier(g);
-            s1.ValueChangedFcn=@(~,~) app.drawFourier(g); s2.ValueChangedFcn=@(~,~) app.drawFourier(g);
-            app.drawFourier(g);
+        %% Layout helpers
+        function g=pageGrid(~,parent,heights)  % no-test-required: UI only
+            g=uigridlayout(parent,[numel(heights) 1],'Scrollable','on');
+            g.ColumnWidth={'1x'}; g.RowHeight=heights;
         end
 
-        function drawFourier(app,g)
-            dd=g.Children(find(isa(g.Children,'matlab.ui.control.DropDown'),1)); %#ok<FNDSB>
-            drops=findobj(g,'Type','uidropdown'); drops=drops(end:-1:1);
-            sliders=findobj(g,'Type','uislider'); sliders=sliders(end:-1:1);
-            type=drops(1).Value; shape=drops(2).Value; d0=sliders(1).Value; width=sliders(2).Value;
-            [mask,D]=ImageProcessingFunctions.frequencyMask(size(app.Active),type,shape,d0,width); %#ok<ASGLU>
-            [spectrum,masked,filtered]=ImageProcessingFunctions.fftFilter(app.Active,mask);
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            ax1=uiaxes(g); ax1.Layout.Row=2; ax1.Layout.Column=1; imagesc(ax1,app.Preview); axis(ax1,'image'); title(ax1,'Original spatial image'); colorbar(ax1);
-            ax2=uiaxes(g); ax2.Layout.Row=2; ax2.Layout.Column=2; imagesc(ax2,20*log10(abs(spectrum)+1)); axis(ax2,'image'); title(ax2,'Log-magnitude spectrum'); colorbar(ax2);
-            ax3=uiaxes(g); ax3.Layout.Row=2; ax3.Layout.Column=3; imagesc(ax3,filtered); axis(ax3,'image'); title(ax3,'Filtered spatial image'); colorbar(ax3);
-            ax4=uiaxes(g); ax4.Layout.Row=2; ax4.Layout.Column=4; imagesc(ax4,mask.*20*log10(abs(masked)+1)); axis(ax4,'image'); title(ax4,'Filter mask / masked spectrum'); colorbar(ax4);
+        function g=row(~,parent,count,index)  % no-test-required: UI only
+            g=uigridlayout(parent,[1 count],'Padding',[0 0 0 0]);
+            g.ColumnWidth=repmat({'1x'},1,count); g.RowHeight={'1x'};
+            g.Layout.Row=index;
         end
 
-        function buildFourierIntuition(app)
-            panel=uipanel(app.MainPanel,'Title','Fourier intuition','BorderType','none'); panel.Position=[1 1 app.MainPanel.Position(3:4)];
-            g=uigridlayout(panel,[2 4]); g.RowHeight={'fit','1x'};
-            freq=[3 8 15]; amp=[1,.6,.35]; phase=zeros(1,3);
-            for k=1:3
-                q=uipanel(g,'Title',sprintf('Wave %d',k)); q.Layout.Row=1; q.Layout.Column=k;
-                qg=uigridlayout(q,[3 1]); qg.RowHeight={'fit','fit','fit'};
-                uilabel(qg,'Text','Frequency'); sf=uislider(qg,'Limits',[1 30],'Value',freq(k)); sf.Layout.Row=1;
-                uilabel(qg,'Text','Amplitude'); sa=uislider(qg,'Limits',[0 2],'Value',amp(k)); sa.Layout.Row=2;
-                uilabel(qg,'Text','Phase'); sp=uislider(qg,'Limits',[-pi pi],'Value',0); sp.Layout.Row=3;
-            end
-            controls=uipanel(g,'Title','Animation'); controls.Layout.Row=1; controls.Layout.Column=4;
-            cg=uigridlayout(controls,[2 1]); playButton=uibutton(cg,'Text','Play sweep'); pauseButton=uibutton(cg,'Text','Pause');
-            playButton.ButtonPushedFcn=@(~,~) app.startWaveSweep(g); pauseButton.ButtonPushedFcn=@(~,~) app.stopWaveSweep();
-            ax1=uiaxes(g); ax1.Layout.Row=2; ax1.Layout.Column=[1 3]; title(ax1,'Combined waveform'); xlabel(ax1,'Time'); ylabel(ax1,'Amplitude');
-            ax2=uiaxes(g); ax2.Layout.Row=2; ax2.Layout.Column=4; title(ax2,'FFT amplitude'); xlabel(ax2,'Frequency'); ylabel(ax2,'Amplitude');
-            app.drawWaves(g);
-            waveSliders=findobj(g,'Type','uislider');
-            for k=1:numel(waveSliders)
-                waveSliders(k).ValueChangedFcn=@(~,~) app.drawWaves(g);
+        function label=text(~,parent,index,content,varargin)  % no-test-required: UI only
+            label=uilabel(parent,'Text',content,'WordWrap','on',varargin{:});
+            label.Layout.Row=index;
+        end
+
+        function control=dropdown(app,parent,name,items,value,tag,callback)  % no-test-required: UI only
+            box=app.field(parent,name);
+            control=uidropdown(box,'Items',items,'Value',value,'Tag',tag,'ValueChangedFcn',@(~,~) callback());
+        end
+
+        function box=field(~,parent,name)  % no-test-required: UI only
+            box=uigridlayout(parent,[3 1],'Padding',[0 0 0 0],'RowSpacing',2);
+            box.RowHeight={'fit','fit','1x'};
+            uilabel(box,'Text',name);
+        end
+
+        function control=slider(app,parent,name,limits,value,step,tag,callback)  % no-test-required: UI only
+            box=app.field(parent,name);
+            title=box.Children(1);
+            control=uislider(box,'Limits',limits,'Value',value,'Tag',tag);
+            title.Text=sprintf('%s: %g',name,value);
+            control.ValueChangedFcn=@(source,~) changed(source);
+            function changed(source)  % no-test-required: UI only
+                snapped=limits(1)+round((source.Value-limits(1))/step)*step;
+                source.Value=min(max(round(snapped,6),limits(1)),limits(2));
+                title.Text=sprintf('%s: %g',name,source.Value);
+                callback();
             end
         end
 
-        function vals=getWaves(app,g)
-            sliders=findobj(g,'Type','uislider'); sliders=sliders(end:-1:1); vals=zeros(3,3);
-            for k=1:3
-                vals(k,:)=[sliders(3*k-2).Value,sliders(3*k-1).Value,sliders(3*k).Value];
-            end
+        function ax=axesAt(~,parent,column,name)  % no-test-required: UI only
+            ax=uiaxes(parent,'Tag',name);
+            ax.Layout.Row=1; ax.Layout.Column=column;
         end
 
-        function drawWaves(app,g,sweep)
-            if nargin<3, sweep=[]; end
-            vals=app.getWaves(g); t=(0:511)'/512;
-            components=zeros(512,3);
-            for k=1:3
-                f=vals(k,1); if k==1 && ~isempty(sweep), f=sweep; end
-                components(:,k)=vals(k,2)*sin(2*pi*f*t+vals(k,3));
-            end
-            combined=sum(components,2);
-            F=abs(fft(combined)); freq=(0:255)'*2; amp=2*F(1:256)/512;
-            ax=findobj(g,'Type','matlab.graphics.axis.Axes'); if numel(ax)<2, return; end
-            ax=sort(ax,'ComparisonMethod','location','ComparisonOrder','xy');
-            cla(ax(1)); plot(ax(1),t,components(:,1),t,components(:,2),t,components(:,3),t,combined,'LineWidth',1.5); legend(ax(1),'Wave 1','Wave 2','Wave 3','Sum','Location','northoutside'); xlabel(ax(1),'Time'); ylabel(ax(1),'Amplitude'); title(ax(1),'Spatial / time-domain signal');
-            cla(ax(2)); bar(ax(2),freq,amp); xlabel(ax(2),'Frequency'); ylabel(ax(2),'Amplitude'); title(ax(2),'FFT amplitude'); xlim(ax(2),[0,32]);
-        end
-
-        function startWaveSweep(app,g)
-            app.stopWaveSweep(); app.Timer=timer('ExecutionMode','fixedRate','Period',0.12,'TimerFcn',@(~,~) app.timerSweep(g)); app.Timer.UserData=1; start(app.Timer);
-        end
-        function timerSweep(app,g)
-            k=app.Timer.UserData; app.drawWaves(g,k); k=k+1; if k>30, k=1; end; app.Timer.UserData=k;
-        end
-        function stopWaveSweep(app)
-            if isa(app.Timer,'timer') && isvalid(app.Timer), stop(app.Timer); delete(app.Timer); app.Timer=[]; end
-        end
-
-        function buildIntensity(app)
-            panel=uipanel(app.MainPanel,'Title','Intensity & filtering','BorderType','none'); panel.Position=[1 1 app.MainPanel.Position(3:4)];
-            tg=uitabgroup(panel,'Position',[1 1 panel.Position(3:4)]);
-            tgTabs={'Gamma correction','Thresholding','Spatial vs frequency','Image operations'};
-            tabs=arrayfun(@(n) uitab(tg,'Title',tgTabs{n}),1:4,'UniformOutput',false);
-            app.buildGamma(tabs{1}); app.buildThreshold(tabs{2}); app.buildCompare(tabs{3}); app.buildOperations(tabs{4});
-        end
-
-        function buildGamma(app,tab)
-            g=uigridlayout(tab,[1 3]); g.ColumnWidth={180,'1x','1x'};
-            s=uislider(g,'Limits',[0.1 5],'Value',1); s.Layout.Row=1; s.Layout.Column=1;
-            s.ValueChangedFcn=@(~,~) app.drawGamma(g,s.Value);
-            app.drawGamma(g,s.Value);
-        end
-        function drawGamma(app,g,gamma)
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            x=(0:255)'/255;
-            ax1=uiaxes(g); ax1.Layout.Row=1; ax1.Layout.Column=2;
-            plot(ax1,x,x.^gamma,'LineWidth',2); xlabel(ax1,'Input'); ylabel(ax1,'Output'); title(ax1,'Transfer curve');
-            ax2=uiaxes(g); ax2.Layout.Row=1; ax2.Layout.Column=3;
-            imagesc(ax2,app.Active.^gamma); axis(ax2,'image'); title(ax2,'Gamma-corrected image'); colorbar(ax2);
-        end
-
-        function buildThreshold(app,tab)
-            g=uigridlayout(tab,[1 3]); g.ColumnWidth={200,'1x','1x'};
-            dd=uidropdown(g,'Items',{'Manual','Otsu'},'Value','Manual'); dd.Layout.Row=1; dd.Layout.Column=1;
-            s=uislider(g,'Limits',[0 1],'Value',0.5); s.Layout.Row=1; s.Layout.Column=1;
-            dd.ValueChangedFcn=@(~,~) app.drawThreshold(g); s.ValueChangedFcn=@(~,~) app.drawThreshold(g);
-            app.drawThreshold(g);
-        end
-        function drawThreshold(app,g)
-            dd=findobj(g,'Type','uidropdown'); s=findobj(g,'Type','uislider');
-            if strcmp(dd.Value,'Otsu'), t=graythresh(app.Active); else, t=s.Value; end
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            ax1=uiaxes(g); ax1.Layout.Row=1; ax1.Layout.Column=2;
-            histogram(ax1,app.Active(:),128); xline(ax1,t,'r','Threshold','LineWidth',2); title(ax1,'Intensity histogram'); xlabel(ax1,'Intensity'); ylabel(ax1,'Pixel count');
-            ax2=uiaxes(g); ax2.Layout.Row=1; ax2.Layout.Column=3;
-            imagesc(ax2,app.Active>t); axis(ax2,'image'); title(ax2,sprintf('Thresholded image (T=%.3f)',t)); colorbar(ax2,'Ticks',[0 1]);
-        end
-
-        function buildCompare(app,tab)
-            g=uigridlayout(tab,[1 5]); g.ColumnWidth={180,180,'1x','1x','1x'};
-            op=uidropdown(g,'Items',{'Smooth','Sharpen'},'Value','Smooth'); op.Layout.Row=1; op.Layout.Column=1;
-            sz=uidropdown(g,'Items',{'3','5','7','9'},'Value','3'); sz.Layout.Row=1; sz.Layout.Column=2;
-            op.ValueChangedFcn=@(~,~) app.drawCompare(g); sz.ValueChangedFcn=@(~,~) app.drawCompare(g);
-            app.drawCompare(g);
-        end
-        function drawCompare(app,g)
-            drop=findobj(g,'Type','uidropdown'); op=drop(1).Value; sz=drop(2).Value;
-            [spatial,frequency]=ImageProcessingFunctions.compareConvolution(app.Active,op,str2double(sz)); diff=abs(spatial-frequency);
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            ax1=uiaxes(g); ax1.Layout.Row=1; ax1.Layout.Column=3; imagesc(ax1,spatial); axis(ax1,'image'); title(ax1,'Spatial convolution'); colorbar(ax1);
-            ax2=uiaxes(g); ax2.Layout.Row=1; ax2.Layout.Column=4; imagesc(ax2,frequency); axis(ax2,'image'); title(ax2,'Frequency multiplication'); colorbar(ax2);
-            ax3=uiaxes(g); ax3.Layout.Row=1; ax3.Layout.Column=5; imagesc(ax3,diff); axis(ax3,'image'); title(ax3,'Pixel difference'); colorbar(ax3);
-        end
-
-        function buildOperations(app,tab)
-            g=uigridlayout(tab,[2 4]); g.RowHeight={'fit','1x'};
-            op=uidropdown(g,'Items',{'Denoising','Blurring','Edge detection','Geometric transform'},'Value','Denoising'); op.Layout.Row=1; op.Layout.Column=1;
-            op.ValueChangedFcn=@(~,~) app.drawOperations(g);
-            app.drawOperations(g);
-        end
-        function drawOperations(app,g)
-            controls=findobj(g,'Type','uidropdown'); operationControls=[];
-            for k=1:numel(controls)
-                if controls(k).Parent==g, operationControls=controls(k); break; end
-            end
-            operation=operationControls.Value;
-            for k=numel(g.Children):-1:1
-                child=g.Children(k);
-                if child~=operationControls, delete(child); end
-            end
-            oldAxes=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(oldAxes);
-            sizeDrop=[]; sigmaSlider=[]; edgeMethod=[]; angleSlider=[]; scaleSlider=[]; transformDrop=[];
-            if strcmp(operation,'Denoising')
-                method=uidropdown(g,'Items',{'Gaussian','Median','Mean'},'Value','Gaussian'); method.Layout.Row=1; method.Layout.Column=2;
-                sigmaSlider=uislider(g,'Limits',[0.1 5],'Value',1); sigmaSlider.Layout.Row=1; sigmaSlider.Layout.Column=3;
-                sizeDrop=uidropdown(g,'Items',{'3','5','7','9'},'Value','3'); sizeDrop.Layout.Row=1; sizeDrop.Layout.Column=4;
-                method.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]); sigmaSlider.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]); sizeDrop.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]);
-                app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]);
-            elseif strcmp(operation,'Blurring')
-                method=uidropdown(g,'Items',{'Gaussian','Mean','Median'},'Value','Gaussian'); method.Layout.Row=1; method.Layout.Column=2;
-                sigmaSlider=uislider(g,'Limits',[0.1 5],'Value',1); sigmaSlider.Layout.Row=1; sigmaSlider.Layout.Column=3;
-                sizeDrop=uidropdown(g,'Items',{'3','5','7','9'},'Value','5'); sizeDrop.Layout.Row=1; sizeDrop.Layout.Column=4;
-                method.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]); sigmaSlider.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]); sizeDrop.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]);
-                app.drawOperationResult(g,operation,method,sigmaSlider,sizeDrop,[]);
-            elseif strcmp(operation,'Edge detection')
-                edgeMethod=uidropdown(g,'Items',{'Sobel','Laplacian','Canny'},'Value','Sobel'); edgeMethod.Layout.Row=1; edgeMethod.Layout.Column=2;
-                sigmaSlider=uislider(g,'Limits',[0.5 3],'Value',1); sigmaSlider.Layout.Row=1; sigmaSlider.Layout.Column=3;
-                edgeMethod.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,edgeMethod,sigmaSlider,[],[]); sigmaSlider.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,edgeMethod,sigmaSlider,[],[]);
-                app.drawOperationResult(g,operation,edgeMethod,sigmaSlider,[],[]);
+        function showImage(~,ax,image,name,map,limits)  % no-test-required: UI only
+            cla(ax);
+            if ndims(image)==3
+                image=ImageProcessingFunctions.displayRGB(image);
             else
-                transformDrop=uidropdown(g,'Items',{'Rotate','Scale','Mirror horizontally','Mirror vertically','Translate'},'Value','Rotate'); transformDrop.Layout.Row=1; transformDrop.Layout.Column=2;
-                angleSlider=uislider(g,'Limits',[-180 180],'Value',0); angleSlider.Layout.Row=1; angleSlider.Layout.Column=3;
-                scaleSlider=uislider(g,'Limits',[0.1 2],'Value',1); scaleSlider.Layout.Row=1; scaleSlider.Layout.Column=4;
-                transformDrop.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,transformDrop,angleSlider,scaleSlider,[]); angleSlider.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,transformDrop,angleSlider,scaleSlider,[]); scaleSlider.ValueChangedFcn=@(~,~) app.drawOperationResult(g,operation,transformDrop,angleSlider,scaleSlider,[]);
-                app.drawOperationResult(g,operation,transformDrop,angleSlider,scaleSlider,[]);
+                image=double(image);
+            end
+            imagesc(ax,[0 size(image,2)-1],[0 size(image,1)-1],image);
+            axis(ax,'image'); ax.YDir='reverse';
+            if ndims(image)==2
+                if nargin>5 && limits(2)>limits(1), clim(ax,limits); end
+                if nargin<5 || isempty(map), map='gray'; end
+                colormap(ax,map); colorbar(ax);
+            end
+            title(ax,name); xlabel(ax,'x (pixels)'); ylabel(ax,'y (pixels)');
+        end
+
+        %% Fourier filtering page
+        function buildFourier(app)  % no-test-required: UI only
+            g=app.pageGrid(app.Page,{'fit','fit',70,'fit',340,340,'fit'});
+            app.text(g,1,'Fourier filtering','FontSize',22,'FontWeight','bold');
+            app.text(g,2,'Explore how frequency-domain masks change the spatial image.');
+            controls=app.row(g,4,3);
+            caption=app.text(g,4,'','Tag','filterNote');
+            images=app.row(g,3,5); masks=app.row(g,2,6);
+            ax=[app.axesAt(images,1,'original'), app.axesAt(images,2,'spectrum'), app.axesAt(images,3,'filtered'), ...
+                app.axesAt(masks,1,'mask'), app.axesAt(masks,2,'masked')];
+            radius=max(1,ceil(hypot(floor(size(app.Active,1)/2),floor(size(app.Active,2)/2))));
+            kind=app.dropdown(controls,'Filter type',{'Low-pass','High-pass','Band-pass'},'Low-pass','kind',@update);
+            profile=app.dropdown(controls,'Filter shape',{'Ideal','Gaussian'},'Ideal','profile',@update);
+            cutoff=app.slider(controls,'Cutoff radius D0 (frequency bins)',[0.1 radius],min(30,radius),0.1,'cutoff',@update);
+            width=app.slider(controls,'Band width (frequency bins)',[0.1 radius],min(20,radius),0.1,'width',@update);
+            app.text(g,7,sprintf(['How to read these visualizations\n\n' ...
+                'The Fourier transform represents the image as a sum of sinusoidal spatial patterns. The log-magnitude spectrum places the zero-frequency (mean-intensity) component at the centre: bright points near the centre encode slow, smooth variations, while points farther away encode fine edges and texture.\n\n' ...
+                '- Filter type: Low-pass keeps slow variations and suppresses detail, high-pass preserves edges and removes smooth shading, and band-pass keeps a selected range of spatial frequencies.\n' ...
+                '- Filter shape: An ideal filter creates a hard cutoff, which can introduce ringing artifacts. A Gaussian filter transitions gradually and usually looks more natural.\n' ...
+                '- Cutoff radius: Increase it to retain more high-frequency detail; decrease it for stronger smoothing.\n' ...
+                '- Band width: This is most important for band-pass filtering. A narrow band isolates specific scales, while a wider band retains more surrounding frequencies.\n\n' ...
+                'The mask and masked spectrum show exactly which frequency components were retained before the inverse FFT reconstructs the filtered spatial image. Try a small Gaussian cutoff change first, then switch to ideal filtering to compare the sharp edge and ringing behaviour.']));
+            app.showImage(ax(1),app.Preview,'Original spatial image');
+            update();
+
+            function update()
+                width.Enable=strcmp(kind.Value,'Band-pass');
+                notes.Lowpass='Keeps frequencies near the centre of the spectrum: smooth shading stays, edges and noise are reduced.';
+                notes.Highpass='Removes frequencies near the centre, including the mean: edges and texture stay, smooth areas go to zero.';
+                notes.Bandpass='Keeps a ring of frequencies around the cutoff radius, isolating detail of one particular scale.';
+                shapes.Ideal='Gain is exactly 0 or 1. The sharp cutoff is selective but causes ringing (Gibbs phenomenon).';
+                shapes.Gaussian='Gain changes smoothly, so there is no ringing, but the separation between frequencies is less sharp.';
+                caption.Text=sprintf('%s: %s\n%s: %s',kind.Value,notes.(erase(kind.Value,'-')),profile.Value,shapes.(profile.Value));
+                mask=ImageProcessingFunctions.frequencyMask(size(app.Active),kind.Value,profile.Value,cutoff.Value,width.Value);
+                [spectrum,masked,filtered]=ImageProcessingFunctions.fftFilter(app.Active,mask);
+                app.showImage(ax(2),20*log1p(abs(spectrum)),'Log-magnitude spectrum','hot');
+                app.showImage(ax(3),filtered,'Filtered spatial image');
+                app.showImage(ax(4),mask,'Frequency mask','parula',[0 1]);
+                app.showImage(ax(5),20*log1p(abs(masked)),'Masked log-magnitude spectrum','hot');
             end
         end
 
-        function drawOperationResult(app,g,operation,controlA,controlB,controlC)
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            switch operation
-                case 'Denoising'
-                    result=ImageProcessingFunctions.denoiseImage(app.Active,controlA.Value,controlB.Value,str2double(controlC.Value));
-                    titleText='Denoising result';
-                case 'Blurring'
-                    result=ImageProcessingFunctions.blurImage(app.Active,controlA.Value,str2double(controlC.Value),controlB.Value); titleText='Blurring result';
-                case 'Edge detection'
-                    result=ImageProcessingFunctions.detectEdges(app.Active,controlA.Value,controlB.Value); titleText='Edge result';
-                otherwise
-                    transform=controlA.Value; angle=controlB.Value; scale=controlC.Value; result=ImageProcessingFunctions.geometricTransform(app.Active,transform,angle,scale,0,0); titleText=strcat(transform,' result');
+        %% Fourier intuition page
+        function buildIntuition(app)  % no-test-required: UI only
+            g=app.pageGrid(app.Page,{'fit','fit',230,900});
+            app.text(g,1,'Fourier intuition','FontSize',22,'FontWeight','bold');
+            app.text(g,2,'Build a signal from waves, then explore its spectrum, convolution and sampling.');
+            controls=app.row(g,3,3);
+            tabs=uitabgroup(g,'Tag','intuitionTabs'); tabs.Layout.Row=4;
+            decomposition=uitab(tabs,'Title','Wave decomposition');
+            convolution=uitab(tabs,'Title','Convolution');
+            nyquist=uitab(tabs,'Title','Nyquist filtering');
+            defaults=[3 1 0; 8 0.6 0; 15 0.35 0];
+            sliders=gobjects(3,3);
+            for k=1:3
+                panel=uipanel(controls,'Title',sprintf('Wave %d',k));
+                inner=uigridlayout(panel,[3 1],'Padding',[6 2 6 2],'RowSpacing',0);
+                inner.RowHeight={'1x','1x','1x'};
+                sliders(k,1)=app.slider(inner,'Frequency (cycles / interval)',[1 30],defaults(k,1),1,sprintf('frequency%d',k),@update);
+                sliders(k,2)=app.slider(inner,'Amplitude',[0 2],defaults(k,2),0.05,sprintf('amplitude%d',k),@update);
+                sliders(k,3)=app.slider(inner,'Phase (radians)',[-3.14 3.14],defaults(k,3),0.01,sprintf('phase%d',k),@update);
             end
-            ax1=uiaxes(g); ax1.Layout.Row=2; ax1.Layout.Column=[1 2]; imagesc(ax1,app.Active); axis(ax1,'image'); title(ax1,'Original'); colorbar(ax1);
-            ax2=uiaxes(g); ax2.Layout.Row=2; ax2.Layout.Column=[3 4]; imagesc(ax2,result); axis(ax2,'image'); title(ax2,titleText); colorbar(ax2);
-        end
+            refresh={app.buildDecomposition(decomposition), app.buildConvolution(convolution), app.buildNyquist(nyquist)};
+            tabs.SelectionChangedFcn=@(~,~) app.stopAnimation();
+            update();
 
-        function buildSegmentation(app)
-            panel=uipanel(app.MainPanel,'Title','Segmentation','BorderType','none'); panel.Position=[1 1 app.MainPanel.Position(3:4)];
-            g=uigridlayout(panel,[2 3]); g.RowHeight={'fit','1x'};
-            dd=uidropdown(g,'Items',{'Threshold','Contours','Hough transform'},'Value','Threshold'); dd.Layout.Row=1; dd.Layout.Column=1;
-            dd.ValueChangedFcn=@(~,~) app.drawSegmentation(g);
-            app.drawSegmentation(g);
-        end
-
-        function drawSegmentation(app,g)
-            controls=findobj(g,'Type','uidropdown'); methodDrop=[];
-            for k=1:numel(controls)
-                if controls(k).Parent==g, methodDrop=controls(k); break; end
-            end
-            method=methodDrop.Value;
-            for k=numel(g.Children):-1:1
-                child=g.Children(k);
-                if child~=methodDrop && ~isa(child,'matlab.graphics.axis.Axes'), delete(child); end
-            end
-            old=findobj(g,'Type','matlab.graphics.axis.Axes'); delete(old);
-            ax=uiaxes(g); ax.Layout.Row=2; ax.Layout.Column=[1 3]; imagesc(ax,app.Active); axis(ax,'image'); hold(ax,'on'); title(ax,method);
-            if strcmp(method,'Threshold')
-                [mask,cutoff]=ImageProcessingFunctions.thresholdSegment(app.Active,0.5,'Otsu');
-                maskOverlay=cat(3,app.Active,app.Active,app.Active); maskOverlay(:,:,1)=maskOverlay(:,:,1)+0.7*mask;
-                imagesc(ax,maskOverlay); hold(ax,'off'); title(ax,sprintf('Otsu threshold %.3f',cutoff));
-            elseif strcmp(method,'Contours')
-                [mask,~]=ImageProcessingFunctions.thresholdSegment(app.Active,0.5,'Otsu'); contours=ImageProcessingFunctions.findContours(mask);
-                for k=1:numel(contours), plot(ax,contours{k}(:,2),contours{k}(:,1),'r','LineWidth',1.5); end
-                title(ax,'Original image with detected contours'); hold(ax,'off');
-            else
-                feature=uidropdown(g,'Items',{'Lines','Circles'},'Value','Lines'); feature.Layout.Row=1; feature.Layout.Column=2;
-                feature.ValueChangedFcn=@(~,~) app.drawSegmentationResult(g,ax,feature);
-                app.drawSegmentationResult(g,ax,feature);
+            function update()
+                app.stopAnimation();
+                waves=arrayfun(@(s) s.Value,sliders);
+                for n=1:numel(refresh), refresh{n}(waves); end
             end
         end
 
-        function drawSegmentationResult(app,g,ax,feature)
-            delete(findobj(ax,'Type','line'));
-            if strcmp(feature.Value,'Lines')
-                [~,lines]=ImageProcessingFunctions.houghLines(app.Active,1,8);
-                for k=1:numel(lines)
-                    p1=lines(k).point1; p2=lines(k).point2;
-                    plot(ax,[p1(1),p2(1)],[p1(2),p2(2)],'r','LineWidth',1.5);
+        function apply=buildDecomposition(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{'fit',400,'fit'});
+            buttons=app.row(g,6,1);
+            plots=app.row(g,2,2);
+            signalAxes=app.axesAt(plots,1,'signal'); spectrumAxes=app.axesAt(plots,2,'amplitude');
+            app.text(g,3,sprintf(['How to read this decomposition\n\n' ...
+                'Any periodic 1D signal can be approximated by adding sine or cosine components of different frequencies. Here, the left plot shows each constituent wave and their sum. The right plot shows the FFT amplitude: each spike identifies a frequency present in the combined signal, and its height indicates the component''s strength.\n\n' ...
+                '- Frequency changes how many cycles occur in the interval. Larger values move the corresponding FFT spike to the right.\n' ...
+                '- Amplitude changes the height of a wave in the spatial plot and the corresponding FFT spike.\n' ...
+                '- Phase shifts a wave left or right. It generally does not change a standard magnitude FFT plot, but it does change how the components reinforce or cancel in the combined signal.\n' ...
+                '- Play sweep temporarily moves the first wave through frequencies 1-30, demonstrating how changing one sinusoidal component produces a changing waveform and a shifting spectral spike.\n\n' ...
+                'When two or more waves overlap, they interfere constructively or destructively. Removing or attenuating a frequency changes the reconstructed signal in the same way that filtering an FFT spectrum changes an image.']));
+            waves=[]; lines=gobjects(1,4); bars=[]; sweep=0;
+            uibutton(buttons,'Text','Play sweep','Tag','playSweep', ...
+                'ButtonPushedFcn',@(~,~) app.startAnimation(@step,0.14));
+            uibutton(buttons,'Text','Pause','Tag','pauseSweep','ButtonPushedFcn',@(~,~) app.stopAnimation());
+            apply=@draw;
+
+            function draw(values)
+                waves=values; sweep=0;
+                [time,components,total,frequencies,amplitudes]=ImageProcessingFunctions.signalValues(waves);
+                cla(signalAxes); hold(signalAxes,'on');
+                colors=[14 142 135; 229 124 58; 92 113 196]/255;
+                for k=1:3, lines(k)=plot(signalAxes,time,components(:,k),'Color',colors(k,:)); end
+                lines(4)=plot(signalAxes,time,total,'Color',[41 44 50]/255,'LineWidth',2.5);
+                hold(signalAxes,'off');
+                reach=sum(waves(:,2))+0.2; ylim(signalAxes,[-reach reach]);
+                legend(signalAxes,{'Wave 1','Wave 2','Wave 3','Sum'},'Location','northoutside','Orientation','horizontal');
+                title(signalAxes,'Spatial / time-domain signal'); xlabel(signalAxes,'Position / time (intervals)'); ylabel(signalAxes,'Amplitude');
+                bars=bar(spectrumAxes,frequencies,amplitudes,'FaceColor',colors(1,:));
+                xlim(spectrumAxes,[0 32]); ylim(spectrumAxes,[0 max(0.2,sum(waves(:,2))*1.1)]);
+                title(spectrumAxes,'Frequency-domain amplitude'); xlabel(spectrumAxes,'Frequency (cycles / interval)'); ylabel(spectrumAxes,'FFT amplitude');
+            end
+
+            function step()
+                sweep=mod(sweep,30)+1;
+                [~,components,total,~,amplitudes]=ImageProcessingFunctions.signalValues(waves,sweep);
+                for k=1:3, lines(k).YData=components(:,k); end
+                lines(4).YData=total; bars.YData=amplitudes;
+            end
+        end
+
+        function apply=buildConvolution(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit','fit',170,120,170,300,'fit'});
+            controls=app.row(g,2,1);
+            note=app.text(g,2,'','Tag','kernelNote');
+            buttons=app.row(g,6,3);
+            inputAxes=uiaxes(g,'Tag','convInput'); inputAxes.Layout.Row=4;
+            kernelAxes=uiaxes(g,'Tag','convKernel'); kernelAxes.Layout.Row=5;
+            outputAxes=uiaxes(g,'Tag','convOutput'); outputAxes.Layout.Row=6;
+            responseAxes=uiaxes(g,'Tag','convResponse'); responseAxes.Layout.Row=7;
+            app.text(g,8,'Each output point is the weighted sum of the input under the kernel. The signal is treated as periodic, so the kernel wraps around the ends. A wider kernel removes more of the higher frequencies.');
+            kind=app.dropdown(controls,'Kernel',{'Moving average','Gaussian'},'Moving average','kernel',@redraw);
+            width=app.slider(controls,'Kernel width (samples)',[3 101],41,2,'kernelWidth',@redraw);
+            signal=[]; time=[]; kernel=[]; output=[]; handles=gobjects(1,3); frame=0;
+            positions=[0:8:511, 511];
+            uibutton(buttons,'Text','Play convolution','Tag','playConvolution', ...
+                'ButtonPushedFcn',@(~,~) app.startAnimation(@step,0.09));
+            uibutton(buttons,'Text','Pause','Tag','pauseConvolution','ButtonPushedFcn',@(~,~) app.stopAnimation());
+            apply=@draw;
+
+            function draw(waves)
+                [time,~,signal]=ImageProcessingFunctions.signalValues(waves);
+                redraw();
+            end
+
+            function redraw()
+                app.stopAnimation(); frame=0;
+                if strcmp(kind.Value,'Gaussian')
+                    note.Text=['Bell-shaped weights (' char(963) ' = width / 6). Its response falls smoothly, with very small side lobes.'];
+                else
+                    note.Text='Equal weights. Its frequency response is sinc-like, with zeros and negative side lobes.';
                 end
-                title(ax,'Original image with Hough lines');
-            else
-                [~,circles]=ImageProcessingFunctions.houghCircles(app.Active,5,50,6);
-                for k=1:size(circles,1)
-                    cx=circles(k,1); cy=circles(k,2); radius=circles(k,3); theta=linspace(0,2*pi,120);
-                    plot(ax,cx+radius*cos(theta),cy+radius*sin(theta),'r','LineWidth',1.5);
-                end
-                title(ax,'Original image with Hough circles');
+                kernel=ImageProcessingFunctions.convolutionKernel(kind.Value,width.Value);
+                output=ImageProcessingFunctions.periodicConvolve(signal,kernel);
+                reach=max(max(abs(signal)),0.1)*1.1;
+                plot(inputAxes,time,signal,'Color',[41 44 50]/255); ylim(inputAxes,[-reach reach]); title(inputAxes,'Input signal');
+                handles(1)=area(kernelAxes,time,zeros(size(time)),'FaceColor',[229 124 58]/255);
+                ylim(kernelAxes,[0 max(kernel)*1.2]); title(kernelAxes,'Kernel at the current shift');
+                cla(outputAxes); hold(outputAxes,'on');
+                handles(2)=plot(outputAxes,time,nan(size(time)),'Color',[14 142 135]/255,'LineWidth',2.5);
+                handles(3)=plot(outputAxes,time(1),output(1),'o','MarkerSize',9,'MarkerFaceColor',[229 124 58]/255);
+                hold(outputAxes,'off'); ylim(outputAxes,[-reach reach]); title(outputAxes,'Convolution output');
+                xlabel(outputAxes,'Position / time (intervals)');
+                show(128);
+
+                frequencies=(0:32).';
+                spectra=[abs(fft(signal)), abs(fft(output))]*2/numel(signal);
+                response=abs(fft(ImageProcessingFunctions.placeKernel(kernel,0,numel(signal))));
+                yyaxis(responseAxes,'left'); bars=bar(responseAxes,frequencies,spectra(1:33,:));
+                bars(1).FaceColor=[184 188 196]/255; bars(2).FaceColor=[14 142 135]/255; ylabel(responseAxes,'Amplitude');
+                yyaxis(responseAxes,'right'); plot(responseAxes,frequencies,response(1:33),'Color',[229 124 58]/255,'LineWidth',2);
+                ylim(responseAxes,[0 1.05]); ylabel(responseAxes,'Gain');
+                legend(responseAxes,{'Input amplitude','Output amplitude','Kernel gain'},'Location','southoutside','Orientation','horizontal');
+                xlabel(responseAxes,'Frequency (cycles / interval)');
+                title(responseAxes,['Convolution theorem: output spectrum = input spectrum ' char(215) ' kernel spectrum']);
+            end
+
+            function show(position)  % no-test-required: UI only
+                handles(1).YData=ImageProcessingFunctions.placeKernel(kernel,position,numel(signal));
+                built=output; built(position+2:end)=NaN;
+                handles(2).YData=built;
+                handles(3).XData=time(position+1); handles(3).YData=output(position+1);
+            end
+
+            function step()  % no-test-required: UI only
+                frame=mod(frame,numel(positions))+1;
+                show(positions(frame));
             end
         end
 
-        function buildDocumentation(app)
-            panel=uipanel(app.MainPanel,'Title','Technical documentation','BorderType','none'); panel.Position=[1 1 app.MainPanel.Position(3:4)];
-            text=uieditfield(panel,'text','Editable','off','Multiline','on','Position',[10 10 panel.Position(3)-20 panel.Position(4)-20]);
-            text.Value={ 'Image loading: normalize I_n=(I-Imin)/(Imax-Imin).' 'Fourier: F=fftshift(fft2(I)); Fm=F.*mask; ifft2(ifftshift(Fm)).' 'Gamma: Iout=Iin.^gamma.' 'Otsu: minimize weighted within-class variance.' 'Convolution: g*K=sum K(i,j)g(x-i,y-j).' 'Gaussian blur: G=e^(-(x^2+y^2)/(2sigma^2)).' 'Sobel: sqrt(Gx^2+Gy^2). Laplacian: Ixx+Iyy. Canny: smoothing, gradient, suppression, hysteresis.' 'Segmentation: mask=I>=T; find_contours(mask).' 'Hough line: rho=x cos(theta)+y sin(theta). Hough circle: (x-a)^2+(y-b)^2=r^2.'};
+        function apply=buildNyquist(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit','fit',420,'fit'});
+            controls=app.row(g,2,1);
+            frequencyLabel=app.text(g,2,'','Tag','nyquistFrequency','FontWeight','bold');
+            messages=app.text(g,3,'','Tag','aliasMessages');
+            plots=app.row(g,2,4);
+            samplingAxes=app.axesAt(plots,1,'sampling'); spectrumAxes=app.axesAt(plots,2,'samplingSpectrum');
+            app.text(g,5,'Sampling can only represent frequencies below half the sampling rate. Higher frequencies alias: they reappear as false low frequencies that cannot be removed afterwards. The Nyquist filter is an ideal low-pass that removes them before sampling, trading lost detail for a reconstruction without false patterns.');
+            rate=app.slider(controls,'Sampling rate (samples / interval)',[4 80],20,1,'samplingRate',@redraw);
+            filtering=uicheckbox(controls,'Text','Apply Nyquist (anti-aliasing) filter before sampling', ...
+                'Tag','nyquistFilter','WordWrap','on','ValueChangedFcn',@(~,~) redraw());
+            waves=[];
+            apply=@draw;
+
+            function draw(values)  % no-test-required: UI only
+                waves=values;
+                redraw();
+            end
+
+            function redraw()  % no-test-required: UI only
+                nyquist=rate.Value/2;
+                frequencyLabel.Text=sprintf('Nyquist frequency: %g cycles / interval',nyquist);
+                notes={};
+                for k=find(waves(:,2)~=0 & waves(:,1)>=nyquist).'
+                    frequency=waves(k,1);
+                    if filtering.Value
+                        notes{end+1}=sprintf('Wave %d (%d cycles) is removed by the filter.',k,frequency); %#ok<AGROW>
+                    elseif frequency==nyquist
+                        notes{end+1}=sprintf('Wave %d is exactly at the Nyquist frequency, so its samples depend on its phase.',k); %#ok<AGROW>
+                    else
+                        alias=ImageProcessingFunctions.aliasFrequency(frequency,rate.Value);
+                        notes{end+1}=sprintf('Wave %d (%d cycles) aliases to %g cycles.',k,frequency,alias); %#ok<AGROW>
+                    end
+                end
+                messages.Text=strjoin(notes,newline);
+                messages.FontColor=[0.75 0.35 0];
+                if filtering.Value, messages.FontColor=[0 0.35 0.75]; end
+
+                [time,~,original,frequencies,originalAmplitude]=ImageProcessingFunctions.signalValues(waves);
+                sampled=waves;
+                if filtering.Value, sampled=ImageProcessingFunctions.nyquistFilter(waves,rate.Value); end
+                [sampleTimes,samples,reconstructed]=ImageProcessingFunctions.sampleAndReconstruct(sampled,rate.Value,numel(time));
+                amplitude=2*abs(fft(reconstructed))/numel(time);
+                amplitude=amplitude(1:numel(frequencies)); amplitude(1)=amplitude(1)/2;
+
+                cla(samplingAxes); hold(samplingAxes,'on');
+                plot(samplingAxes,time,original,'Color',[184 188 196]/255,'LineWidth',2.5);
+                plot(samplingAxes,time,reconstructed,'Color',[14 142 135]/255);
+                plot(samplingAxes,sampleTimes,samples,'o','Color',[229 124 58]/255,'MarkerFaceColor',[229 124 58]/255);
+                hold(samplingAxes,'off');
+                legend(samplingAxes,{'Original','Reconstructed','Samples'},'Location','southoutside','Orientation','horizontal');
+                title(samplingAxes,'Sampling and reconstruction'); xlabel(samplingAxes,'Position / time (intervals)');
+                bars=bar(spectrumAxes,frequencies(1:43),[originalAmplitude(1:43), amplitude(1:43)]);
+                bars(1).FaceColor=[184 188 196]/255; bars(2).FaceColor=[14 142 135]/255;
+                xline(spectrumAxes,nyquist,'--','Color',[229 124 58]/255,'LineWidth',2,'HandleVisibility','off');
+                xlim(spectrumAxes,[0 42]);
+                legend(spectrumAxes,{'Original spectrum','Reconstructed spectrum'},'Location','southoutside','Orientation','horizontal');
+                title(spectrumAxes,'Spectrum'); xlabel(spectrumAxes,'Frequency (cycles / interval)');
+            end
+        end
+
+        function startAnimation(app,step,period)  % no-test-required: UI only
+            app.stopAnimation();
+            app.Timer=timer('ExecutionMode','fixedSpacing','Period',period,'TimerFcn',@(~,~) step(), ...
+                'BusyMode','drop');
+            start(app.Timer);
+        end
+
+        function stopAnimation(app)  % no-test-required: UI only
+            if ~isempty(app.Timer) && isvalid(app.Timer), stop(app.Timer); delete(app.Timer); end
+            app.Timer=[];
+        end
+
+        %% Intensity and filtering page
+        function buildIntensity(app)  % no-test-required: UI only
+            g=app.pageGrid(app.Page,{'fit','1x'});
+            g.Scrollable='off';
+            app.text(g,1,'Intensity & filtering','FontSize',22,'FontWeight','bold');
+            tabs=uitabgroup(g,'Tag','intensityTabs'); tabs.Layout.Row=2;
+            app.buildGamma(uitab(tabs,'Title','Gamma correction'));
+            app.buildThreshold(uitab(tabs,'Title','Thresholding'));
+            app.buildCompare(uitab(tabs,'Title','Spatial vs frequency'));
+            app.buildOperations(uitab(tabs,'Title','Image operations'));
+            app.buildSegmentation(uitab(tabs,'Title','Segmentation'));
+        end
+
+        function buildGamma(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,340,'fit'});
+            controls=app.row(g,2,1);
+            plots=app.row(g,2,2);
+            curve=app.axesAt(plots,1,'gammaCurve'); result=app.axesAt(plots,2,'gammaImage');
+            app.text(g,3,sprintf(['Gamma correction theory\n\n' ...
+                'Gamma correction applies a point-wise intensity transform O = I^gamma after the image is normalized to [0, 1]. It changes relative brightness without changing spatial structure. A gamma below 1 lifts shadows and makes dark pixels brighter, while gamma above 1 compresses highlights and makes the image darker. The curve shows exactly how each input intensity maps to an output intensity: points above the diagonal brighten, and points below it darken.\n\n' ...
+                'Adjust gamma in small steps and watch the curve and image together. For example, gamma 0.5 is useful for revealing mid-dark details, while gamma 2.0 emphasizes stronger bright/dark separation.']));
+            gamma=app.slider(controls,'Gamma',[0.1 5],1,0.05,'gamma',@update);
+            update();
+
+            function update()
+                x=linspace(0,1,256);
+                plot(curve,x,x.^gamma.Value,'Color',[14 142 135]/255,'LineWidth',3);
+                title(curve,'Intensity transfer curve'); xlabel(curve,'Input intensity'); ylabel(curve,'Output intensity');
+                app.showImage(result,app.Active.^gamma.Value,'Gamma-corrected image','gray',[0 1]);
+            end
+        end
+
+        function buildThreshold(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit',340,'fit'});
+            controls=app.row(g,3,1);
+            caption=app.text(g,2,'','Tag','thresholdCaption');
+            plots=app.row(g,2,3);
+            histogramAxes=app.axesAt(plots,1,'histogram'); result=app.axesAt(plots,2,'thresholded');
+            app.text(g,4,sprintf(['Thresholding theory\n\n' ...
+                'Thresholding converts a grayscale image into a binary decision: pixels on one side of the threshold become foreground, and pixels on the other side become background. The histogram shows the number of pixels at each intensity, while the vertical line marks the selected cutoff.\n\n' ...
+                '- Manual is useful when you know the desired intensity range or want to isolate a specific object.\n' ...
+                '- Otsu automatically chooses a threshold that seeks to minimize within-class variance, or equivalently maximize separation between the foreground and background intensity distributions.\n\n' ...
+                'Lowering or raising the manual threshold changes which pixels qualify as foreground. Otsu is a good starting point, but it can be less effective for highly overlapping or strongly biased distributions.']));
+            method=app.dropdown(controls,'Threshold method',{'Manual','Otsu'},'Manual','thresholdMethod',@update);
+            manual=app.slider(controls,'Threshold',[0 1],0.5,0.005,'threshold',@update);
+            update();
+
+            function update()
+                manual.Enable=strcmp(method.Value,'Manual');
+                [~,cutoff]=ImageProcessingFunctions.thresholdSegment(app.Active,manual.Value,method.Value);
+                caption.Text=sprintf('Threshold: %.4f',cutoff);
+                histogram(histogramAxes,app.Active(:),linspace(0,1,129),'FaceColor',[14 142 135]/255);
+                xline(histogramAxes,cutoff,'Color',[215 91 69]/255,'LineWidth',3);
+                title(histogramAxes,'Intensity histogram and threshold'); xlabel(histogramAxes,'Intensity'); ylabel(histogramAxes,'Pixel count');
+                app.showImage(result,app.Active>cutoff,'Thresholded image','gray',[0 1]);
+            end
+        end
+
+        function buildCompare(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit',320,'fit','fit'});
+            controls=app.row(g,2,1);
+            caption=app.text(g,2,'');
+            plots=app.row(g,3,3);
+            ax=[app.axesAt(plots,1,'spatial'), app.axesAt(plots,2,'frequency'), app.axesAt(plots,3,'difference')];
+            maximum=app.text(g,4,'','Tag','maxDifference');
+            app.text(g,5,sprintf(['Spatial and frequency filtering theory\n\n' ...
+                'These views implement the convolution theorem: spatial convolution corresponds to point-wise multiplication in the frequency domain. Smooth uses a local averaging kernel to reduce rapid intensity changes. Sharpen emphasizes edges by subtracting local average information and strengthening local contrast.\n\n' ...
+                '- Spatial convolution applies the selected odd-sized kernel directly to each neighborhood.\n' ...
+                '- Frequency filtering FFT-transforms the image and kernel, then multiplies the spectra and applies the inverse FFT.\n' ...
+                '- The difference heatmap measures the absolute pixel error between the two implementations. A small value indicates good agreement; a larger value can indicate mismatched boundary treatment or numerical effects.\n\n' ...
+                'The controls switch both the kernel family and neighborhood size. Use Smooth with a larger kernel to suppress more fine detail, or use Sharpen with a larger kernel to emphasize broader edge transitions. Very large kernels can also increase ringing or make the output look less localized. Both methods use periodic boundaries here so their edge behavior is consistent.']));
+            operation=app.dropdown(controls,'Filter',{'Smooth','Sharpen'},'Smooth','compareOperation',@update);
+            sizes=app.dropdown(controls,'Filter size',{'3','5','7','9'},'3','compareSize',@update);
+            update();
+
+            function update()
+                n=str2double(sizes.Value);
+                caption.Text=sprintf('Both methods use the same %d x %d kernel and periodic boundary conditions.',n,n);
+                [spatial,frequency]=ImageProcessingFunctions.compareConvolution(app.Active,operation.Value,n);
+                difference=abs(spatial-frequency);
+                limits=[min(min(spatial(:)),min(frequency(:))), max(max(spatial(:)),max(frequency(:)))];
+                app.showImage(ax(1),spatial,'Spatial convolution','gray',limits);
+                app.showImage(ax(2),frequency,'Frequency multiplication','gray',limits);
+                app.showImage(ax(3),difference,'Absolute pixel difference','hot');
+                maximum.Text=sprintf('Maximum absolute difference: %.3e',max(difference(:)));
+            end
+        end
+
+        function buildOperations(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit',70,70,'fit',340,'fit'});
+            top=app.row(g,4,1);
+            noiseNote=app.text(g,2,'','Tag','noiseNote');
+            first=app.row(g,4,3); second=app.row(g,4,4);
+            note=app.text(g,5,'','Tag','operationNote');
+            plots=uigridlayout(g,[1 1],'Padding',[0 0 0 0]); plots.Layout.Row=6;
+            theory=app.text(g,7,'','Tag','operationTheory');
+            operation=app.dropdown(top,'Operation',{'Denoising','Blurring','Edge detection','Geometric transform'}, ...
+                'Denoising','operation',@rebuild);
+            controls=struct();
+            rebuild();
+
+            function rebuild()
+                delete(first.Children); delete(second.Children);
+                controls=struct();
+                denoising=strcmp(operation.Value,'Denoising');
+                switch operation.Value
+                    case 'Denoising'
+                        controls.noise=app.dropdown(first,'Noise type',{'Gaussian','Salt & pepper','Speckle','None'},'Gaussian','noiseType',@update);
+                        controls.amount=app.slider(first,'Noise strength',[0.01 0.5],0.1,0.01,'noiseAmount',@update);
+                        controls.probability=app.slider(first,'Salt/pepper probability',[0.01 0.5],0.05,0.01,'noiseProbability',@update);
+                        box=app.field(first,'Noise seed');
+                        controls.seed=uispinner(box,'Limits',[0 999999],'Value',42,'RoundFractionalValues','on', ...
+                            'Tag','noiseSeed','ValueChangedFcn',@(~,~) update());
+                        controls.method=app.dropdown(second,'Denoising method',{'Gaussian','Median','Mean'},'Gaussian','method',@update);
+                        controls.sigma=app.slider(second,'Sigma / strength',[0.1 5],1,0.1,'sigma',@update);
+                        controls.size=app.dropdown(second,'Filter size',{'3','5','7','9'},'3','filterSize',@update);
+                    case 'Blurring'
+                        controls.method=app.dropdown(first,'Blur method',{'Gaussian','Mean','Median'},'Gaussian','method',@update);
+                        controls.size=app.dropdown(first,'Filter size',{'3','5','7','9'},'5','filterSize',@update);
+                        controls.sigma=app.slider(first,'Gaussian sigma',[0.1 5],1,0.1,'sigma',@update);
+                    case 'Edge detection'
+                        controls.method=app.dropdown(first,'Edge operator',{'Sobel','Laplacian','Canny'},'Sobel','method',@update);
+                        controls.size=app.dropdown(first,'Filter size',{'3','5','7','9'},'3','filterSize',@update);
+                    otherwise
+                        controls.method=app.dropdown(first,'Transform', ...
+                            {'Rotate','Scale','Mirror horizontally','Mirror vertically','Translate'},'Rotate','method',@transformChanged);
+                end
+                noiseNote.Visible=denoising;
+                g.RowHeight{4}=70*denoising;
+                delete(plots.Children);
+                plots.ColumnWidth=repmat({'1x'},1,2+denoising); plots.RowHeight={'1x'};
+                for k=1:2+denoising, app.axesAt(plots,k,sprintf('operationImage%d',k)); end
+                if strcmp(operation.Value,'Geometric transform'), transformChanged(); else, update(); end
+            end
+
+            function transformChanged()  % no-test-required: UI only
+                method=controls.method;
+                delete(first.Children(first.Children~=method.Parent));
+                controls=struct('method',method);
+                switch method.Value
+                    case 'Rotate'
+                        controls.angle=app.slider(first,'Rotation angle',[-180 180],0,1,'angle',@update);
+                    case 'Scale'
+                        controls.scale=app.slider(first,'Scale factor',[0.1 2],1,0.05,'scale',@update);
+                    case 'Translate'
+                        controls.offsetX=app.slider(first,'Horizontal offset',[-100 100],0,1,'offsetX',@update);
+                        controls.offsetY=app.slider(first,'Vertical offset',[-100 100],0,1,'offsetY',@update);
+                end
+                update();
+            end
+
+            function update()
+                ax=arrayfun(@(k) findobj(plots,'Tag',sprintf('operationImage%d',k)),1:2+strcmp(operation.Value,'Denoising'));
+                image=app.Active;
+                app.showImage(ax(1),image,'Original image');
+                switch operation.Value
+                    case 'Denoising'
+                        noise=controls.noise.Value;
+                        controls.amount.Enable=any(strcmp(noise,{'Gaussian','Speckle'}));
+                        controls.probability.Enable=strcmp(noise,'Salt & pepper');
+                        switch noise
+                            case 'Gaussian', description='Additive, zero-mean noise that is independent of the signal, such as electronic sensor noise.';
+                            case 'Salt & pepper', description='Randomly chosen pixels become black or white, such as dead pixels or transmission errors.';
+                            case 'Speckle', description='Multiplicative noise whose size grows with intensity, as seen in ultrasound, radar and laser images.';
+                            otherwise, description='No noise is added, which shows what the denoising filter does to clean detail.';
+                        end
+                        noiseNote.Text=sprintf('%s noise: %s',noise,description);
+                        noisy=ImageProcessingFunctions.addNoise(image,noise,controls.amount.Value,controls.probability.Value,controls.seed.Value);
+                        switch controls.method.Value
+                            case 'Gaussian', description='Distance-weighted average controlled by sigma (filter size is not used). Good for Gaussian noise; blurs edges.';
+                            case 'Median', description='Middle value of each window (sigma is not used). Removes isolated impulses while keeping step edges.';
+                            otherwise, description='Unweighted window average (sigma is not used). Reduces random noise but blurs edges strongly.';
+                        end
+                        note.Text=sprintf('%s denoising: %s',controls.method.Value,description);
+                        result=ImageProcessingFunctions.denoiseImage(noisy,controls.method.Value,controls.sigma.Value,str2double(controls.size.Value));
+                        app.showImage(ax(2),noisy,'Noisy image','gray',[0 1]);
+                        app.showImage(ax(3),ImageProcessingFunctions.normalize01(result),'Denoised image','gray',[0 1]);
+                        explanation='Denoising estimates a cleaner pixel value from the noisy copy. Gaussian denoising reduces smooth additive noise, median filtering is strong against isolated impulses, and mean filtering averages nearby pixels. Change the noise type and seed to compare how each method responds.';
+                    case 'Blurring'
+                        switch controls.method.Value
+                            case 'Gaussian', description='Smooth, isotropic low-pass filter. Strength is set by sigma; filter size is not used.';
+                            case 'Mean', description='Box filter over the chosen window; sigma is not used. Can leave blocky or streaked artefacts.';
+                            otherwise, description='Non-linear window median; sigma is not used. Removes small bright or dark details, keeps large edges.';
+                        end
+                        note.Text=sprintf('%s blur: %s',controls.method.Value,description);
+                        result=ImageProcessingFunctions.blurImage(image,controls.method.Value,str2double(controls.size.Value),controls.sigma.Value);
+                        explanation='Blurring attenuates fine spatial detail. Gaussian blur applies a smooth weighted neighborhood, mean blur applies equal weights, and median blur preserves edges better when bright or dark outliers are present.';
+                    case 'Edge detection'
+                        switch controls.method.Value
+                            case 'Sobel', description='First derivative: gradient magnitude. Sizes above 3 smooth the resulting edge map.';
+                            case 'Laplacian', description='Second derivative: edges are sign changes, so flat areas appear mid-grey. Sizes above 3 smooth the result.';
+                            otherwise, description='Multi-stage detector giving thin, connected binary edges (sigma = 1). Filter size is not used.';
+                        end
+                        note.Text=sprintf('%s: %s',controls.method.Value,description);
+                        result=ImageProcessingFunctions.detectEdges(image,controls.method.Value,str2double(controls.size.Value));
+                        explanation='Edge detection highlights rapid intensity changes. Sobel estimates gradients by direction, Laplacian detects curvature, and Canny adds gradient suppression and hysteresis thresholding to produce cleaner edge maps.';
+                    otherwise
+                        transform=controls.method.Value;
+                        values=struct('angle',0,'scale',1,'offsetX',0,'offsetY',0);
+                        for name=fieldnames(values).'
+                            if isfield(controls,name{1}), values.(name{1})=controls.(name{1}).Value; end
+                        end
+                        switch transform
+                            case 'Rotate', description='Turns the image about its centre with bilinear interpolation. Corners leaving the frame are lost.';
+                            case 'Scale', description='Zooms about the centre with bilinear interpolation, then crops or pads to the original size.';
+                            case 'Mirror horizontally', description='Reverses the order of the columns (left becomes right). No interpolation is needed.';
+                            case 'Mirror vertically', description='Reverses the order of the rows (top becomes bottom). No interpolation is needed.';
+                            otherwise, description='Moves the image right and down by positive offsets. Uncovered pixels are filled with zero.';
+                        end
+                        note.Text=sprintf('%s: %s',transform,description);
+                        result=ImageProcessingFunctions.geometricTransform(image,transform,values.angle,values.scale,values.offsetX,values.offsetY);
+                        explanation='Geometric transforms change pixel coordinates rather than intensity. Rotation and translation use interpolation and fill uncovered areas, scaling zooms around the image center, and mirroring reverses pixels across the vertical or horizontal axis.';
+                end
+                if ~strcmp(operation.Value,'Denoising')
+                    app.showImage(ax(2),ImageProcessingFunctions.normalize01(result),[operation.Value ' result'],'gray',[0 1]);
+                end
+                theory.Text=sprintf('%s theory\n\n%s',operation.Value,explanation);
+            end
+        end
+
+        function buildSegmentation(app,tab)  % no-test-required: UI only
+            g=app.pageGrid(tab,{70,'fit',70,420,'fit',0,0,0,'fit'});
+            top=app.row(g,3,1);
+            note=app.text(g,2,'','Tag','segmentationNote');
+            controlRow=app.row(g,3,3);
+            plots=uigridlayout(g,[1 1],'Padding',[0 0 0 0]); plots.Layout.Row=4;
+            caption=app.text(g,5,'','Tag','segmentationCaption');
+            regionControls=app.row(g,3,6);
+            regionInfo=app.text(g,7,'','Tag','regionInfo');
+            regionGrid=uigridlayout(g,[1 4],'Padding',[0 0 0 0],'Tag','regionGrid'); regionGrid.Layout.Row=8;
+            theory=app.text(g,9,'','Tag','segmentationTheory');
+            method=app.dropdown(top,'Segmentation method',{'Threshold','Contours','Hough transform'},'Threshold','segmentation',@rebuild);
+            box=app.field(regionControls,'Minimum region size (pixels)');
+            minimum=uispinner(box,'Limits',[1 numel(app.Active)],'Value',min(50,numel(app.Active)), ...
+                'RoundFractionalValues','on','Tag','minRegion','ValueChangedFcn',@(~,~) update());
+            box=app.field(regionControls,'Region page');
+            page=uispinner(box,'Limits',[1 2],'Value',1,'RoundFractionalValues','on','Tag','regionPage', ...
+                'ValueChangedFcn',@(~,~) update());
+            controls=struct();
+            rebuild();
+
+            function rebuild()  % no-test-required: UI only
+                delete(controlRow.Children);
+                controls=struct();
+                page.Value=1;
+                switch method.Value
+                    case 'Hough transform'
+                        controls.feature=app.dropdown(controlRow,'Hough feature',{'Lines','Circles'},'Lines','houghFeature',@featureChanged);
+                        featureChanged();
+                    otherwise
+                        controls.source=app.dropdown(controlRow,'Threshold source',{'Manual','Otsu'},'Manual','thresholdSource',@update);
+                        controls.threshold=app.slider(controlRow,'Threshold',[0 1],0.5,0.005,'segmentationThreshold',@update);
+                        update();
+                end
+            end
+
+            function featureChanged()  % no-test-required: UI only
+                feature=controls.feature;
+                delete(controlRow.Children(controlRow.Children~=feature.Parent));
+                controls=struct('feature',feature);
+                if strcmp(feature.Value,'Lines')
+                    controls.sigma=app.slider(controlRow,'Canny sigma',[0.5 3],1,0.1,'houghSigma',@update);
+                    controls.count=app.slider(controlRow,'Maximum lines',[1 20],8,1,'houghLineCount',@update);
+                else
+                    controlRow.ColumnWidth=repmat({'1x'},1,4);
+                    controls.radiusMin=app.slider(controlRow,'Minimum radius',[3 100],10,1,'radiusMin',@update);
+                    controls.radiusMax=app.slider(controlRow,'Maximum radius',[5 150],50,1,'radiusMax',@update);
+                    controls.count=app.slider(controlRow,'Maximum circles',[1 20],6,1,'houghCircleCount',@update);
+                end
+                update();
+            end
+
+            function update()  % no-test-required: UI only
+                delete(plots.Children);
+                image=app.Active;
+                hough=strcmp(method.Value,'Hough transform');
+                columns=1+strcmp(method.Value,'Threshold');
+                plots.ColumnWidth=repmat({'1x'},1,columns); plots.RowHeight={'1x'};
+                ax=app.axesAt(plots,1,'segmentationImage');
+                switch method.Value
+                    case 'Threshold'
+                        note.Text='Splits pixels by intensity alone: values at or above the cutoff are foreground.';
+                    case 'Contours'
+                        note.Text='Draws the boundaries between foreground and background of the thresholded mask.';
+                    otherwise
+                        note.Text='Finds parametric shapes: edge pixels vote for the lines or circles that pass through them.';
+                end
+                if hough
+                    showHough(ax);
+                    showRegions([]);
+                    return
+                end
+                controls.threshold.Enable=strcmp(controls.source.Value,'Manual');
+                [mask,cutoff]=ImageProcessingFunctions.thresholdSegment(image,controls.threshold.Value,controls.source.Value);
+                if strcmp(method.Value,'Threshold')
+                    app.showImage(ax,image,'Original image');
+                    app.showImage(app.axesAt(plots,2,'segmentationMask'),mask,'Binary segmentation','parula',[0 1]);
+                    caption.Text=sprintf('Selected cutoff: %.4f | foreground pixels: %.1f%%',cutoff,100*mean(mask(:)));
+                    explanation='Simple threshold segmentation assigns a pixel to foreground when its normalized intensity is at or above the cutoff. Otsu estimates a cutoff by separating the image histogram into two low-variance classes.';
+                else
+                    contours=ImageProcessingFunctions.findContours(mask);
+                    app.showImage(ax,image,'Original image with detected contours');
+                    hold(ax,'on');
+                    for k=1:numel(contours)
+                        plot(ax,contours{k}(:,2)-1,contours{k}(:,1)-1,'Color',[239 77 91]/255,'LineWidth',1.5);
+                    end
+                    hold(ax,'off');
+                    caption.Text=sprintf('Selected cutoff: %.4f | contours found: %d',cutoff,numel(contours));
+                    explanation='Contours trace boundaries around the foreground regions of the thresholded mask. Increasing or decreasing the threshold changes the connected regions and may merge, split, or remove contours.';
+                end
+                theory.Text=sprintf('Segmentation theory\n\n%s',explanation);
+                showRegions(mask);
+            end
+
+            function showHough(ax)  % no-test-required: UI only
+                image=app.Active;
+                if strcmp(controls.feature.Value,'Lines')
+                    hint='Each edge pixel votes for every (angle, distance) pair of a line through it.';
+                    [~,lines]=ImageProcessingFunctions.houghLines(image,controls.sigma.Value,controls.count.Value);
+                    app.showImage(ax,image,'Original image with Hough lines');
+                    hold(ax,'on');
+                    for k=1:numel(lines)
+                        plot(ax,[lines(k).point1(1) lines(k).point2(1)]-1,[lines(k).point1(2) lines(k).point2(2)]-1, ...
+                            'Color',[239 77 91]/255,'LineWidth',1.5);
+                    end
+                    hold(ax,'off');
+                    caption.Text=sprintf('Canny edge feature with %d strongest Hough line peaks',numel(lines));
+                    explanation='The Hough transform maps edge pixels into a parameter space of line angle and distance from the origin. Peaks in that accumulator represent strong collinear edge groups; a larger peak count accepts weaker lines.';
+                else
+                    hint='Each edge pixel votes for possible centres at each radius. Large images are reduced to 256 pixels first.';
+                    largest=max(controls.radiusMin.Value+1,controls.radiusMax.Value);
+                    [~,circles]=ImageProcessingFunctions.houghCircles(image,controls.radiusMin.Value,largest,controls.count.Value);
+                    app.showImage(ax,image,'Original image with Hough circles');
+                    hold(ax,'on');
+                    theta=linspace(0,2*pi,120);
+                    for k=1:size(circles,1)
+                        plot(ax,circles(k,1)-1+circles(k,3)*cos(theta),circles(k,2)-1+circles(k,3)*sin(theta), ...
+                            'Color',[239 77 91]/255,'LineWidth',1.5);
+                    end
+                    hold(ax,'off');
+                    caption.Text=sprintf('Canny edges with %d strongest Hough circle peaks',size(circles,1));
+                    explanation='Circle Hough detection adds radius to the accumulator dimensions: edge evidence votes for possible circle centers and radii. A narrow radius range is faster and more selective; a wider range is more general but can produce false positives.';
+                end
+                xlim(ax,[-0.5 size(image,2)-0.5]); ylim(ax,[-0.5 size(image,1)-0.5]);
+                note.Text=sprintf('%s\n%s',note.Text,hint);
+                theory.Text=sprintf('Segmentation theory\n\n%s',explanation);
+            end
+
+            function showRegions(mask)  % no-test-required: UI only
+                delete(regionGrid.Children);
+                if isempty(mask)
+                    g.RowHeight(6:8)={0,0,0};
+                    return
+                end
+                [labels,regions]=ImageProcessingFunctions.labelRegions(mask,minimum.Value);
+                total=size(regions,1);
+                hidden=max(labels(:))-total;
+                pages=max(1,ceil(total/12));
+                page.Value=min(page.Value,pages);
+                page.Limits=[1 max(2,pages)];
+                page.Enable=pages>1;
+                regionInfo.Text=sprintf(['Segmented regions (page %d of %d)\nEach image highlights one group of ' ...
+                    'edge-connected foreground pixels and dims everything else.\n%d regions, largest first | %d smaller regions hidden'], ...
+                    page.Value,pages,total,hidden);
+                shown=(page.Value-1)*12+1:min(page.Value*12,total);
+                rows=ceil(numel(shown)/4);
+                if total==0
+                    regionInfo.Text=sprintf('%s\nNo regions to show. Lower the minimum size or the threshold.',regionInfo.Text);
+                end
+                g.RowHeight(6:8)={70,'fit',260*rows};
+                if rows==0, return; end
+                regionGrid.RowHeight=repmat({'1x'},1,rows);
+                for k=1:numel(shown)
+                    ax=uiaxes(regionGrid,'Tag','region');
+                    ax.Layout.Row=ceil(k/4); ax.Layout.Column=mod(k-1,4)+1;
+                    imagesc(ax,ImageProcessingFunctions.regionImage(app.Active,labels,regions(shown(k),1)),[0 1]);
+                    axis(ax,'image','off'); colormap(ax,'gray');
+                    title(ax,sprintf('Region %d: %d px',shown(k),regions(shown(k),2)));
+                end
+            end
         end
     end
 end
