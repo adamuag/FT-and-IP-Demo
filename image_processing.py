@@ -4,7 +4,7 @@ import io
 
 import numpy as np
 from PIL import Image, ImageOps
-from scipy import ndimage
+from scipy import ndimage, signal
 from skimage import color, feature, filters, measure, transform
 
 
@@ -88,6 +88,48 @@ def compare_convolution(image, operation, filter_size=3):
     return spatial, frequency
 
 
+def convolution_kernel(kind, width):
+    if width < 1 or width % 2 == 0:
+        raise ValueError("Kernel width must be a positive odd integer.")
+    offsets = np.arange(width) - width // 2
+    if kind == "Gaussian":
+        kernel = np.exp(-(offsets ** 2) / (2 * (width / 6.0) ** 2))
+    else:
+        kernel = np.ones(width)
+    return kernel / kernel.sum()
+
+
+def place_kernel(kernel, position, length):
+    """Centre a 1D kernel at a position on a periodic axis."""
+    if len(kernel) > length:
+        raise ValueError("Kernel cannot be longer than the signal.")
+    placed = np.zeros(length)
+    placed[(position + np.arange(len(kernel)) - len(kernel) // 2) % length] = kernel
+    return placed
+
+
+def periodic_convolve(signal, kernel):
+    return ndimage.convolve1d(np.asarray(signal, dtype=float), kernel, mode="wrap")
+
+
+def nyquist_filter(waves, sampling_rate):
+    """Ideal anti-aliasing: silence (frequency, amplitude, phase) waves at or above half the sampling rate."""
+    return [(frequency, amplitude if frequency < sampling_rate / 2 else 0.0, phase)
+            for frequency, amplitude, phase in waves]
+
+
+def alias_frequency(frequency, sampling_rate):
+    return abs(frequency - sampling_rate * round(frequency / sampling_rate))
+
+
+def sample_and_reconstruct(waves, sampling_rate, count=512):
+    """Sample sine waves over one interval, then band-limited (sinc) interpolate the samples."""
+    sample_times = np.arange(sampling_rate) / sampling_rate
+    samples = sum(amplitude * np.sin(2 * np.pi * frequency * sample_times + phase)
+                  for frequency, amplitude, phase in waves)
+    return sample_times, samples, signal.resample(samples, count)
+
+
 def otsu_threshold(image):
     if np.all(image == image.flat[0]):
         return float(image.flat[0])
@@ -150,6 +192,19 @@ def find_image_contours(image, threshold=None):
     mask, cutoff = threshold_segment(image, threshold)
     contours = measure.find_contours(mask, level=0.5)
     return mask, contours, cutoff
+
+
+def label_regions(mask, min_size=1):
+    """Label 4-connected foreground regions; return labels and (label, area) pairs, largest first."""
+    labels = measure.label(np.asarray(mask) > 0, connectivity=1)
+    areas = np.bincount(labels.ravel())
+    regions = [(label, int(area)) for label, area in enumerate(areas) if label and area >= min_size]
+    return labels, sorted(regions, key=lambda region: region[1], reverse=True)
+
+
+def region_image(image, labels, label, dim=0.15):
+    """Show one region at full intensity and the rest of the image dimmed."""
+    return np.where(labels == label, image, np.asarray(image, dtype=float) * dim)
 
 
 def hough_lines(image, edge_sigma=1.0, peak_count=8):

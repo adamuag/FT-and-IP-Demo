@@ -20,6 +20,14 @@ from image_processing import (
     load_image,
     normalize,
     otsu_threshold,
+    convolution_kernel,
+    place_kernel,
+    periodic_convolve,
+    nyquist_filter,
+    alias_frequency,
+    sample_and_reconstruct,
+    label_regions,
+    region_image,
 )
 
 
@@ -58,6 +66,27 @@ class ImageProcessingTests(unittest.TestCase):
                     spatial, frequency = compare_convolution(random.random(shape), operation, filter_size)
                     np.testing.assert_allclose(spatial, frequency, atol=1e-12)
 
+    def test_periodic_convolution_matches_frequency_product(self):
+        values = np.random.default_rng(1).random(64)
+        for kind in ("Moving average", "Gaussian"):
+            kernel = convolution_kernel(kind, 9)
+            self.assertAlmostEqual(kernel.sum(), 1.0)
+            expected = np.fft.ifft(np.fft.fft(values) * np.fft.fft(place_kernel(kernel, 0, 64))).real
+            np.testing.assert_allclose(periodic_convolve(values, kernel), expected, atol=1e-12)
+        with self.assertRaises(ValueError):
+            convolution_kernel("Gaussian", 4)
+
+    def test_nyquist_filter_prevents_aliasing(self):
+        waves = [(3, 1.0, 0.0), (10, 0.5, 0.3), (15, 0.5, 0.0)]
+        self.assertEqual([amplitude for _, amplitude, _ in nyquist_filter(waves, 20)], [1.0, 0.0, 0.0])
+        self.assertEqual(alias_frequency(15, 20), 5)
+        dense = np.arange(512) / 512
+        for sampled, expected_frequency in ((nyquist_filter(waves[2:], 20), None), (waves[2:], 5)):
+            _, samples, reconstructed = sample_and_reconstruct(sampled, 20)
+            self.assertEqual(len(samples), 20)
+            expected = 0 * dense if expected_frequency is None else -0.5 * np.sin(2 * np.pi * expected_frequency * dense)
+            np.testing.assert_allclose(reconstructed, expected, atol=1e-12)
+
     def test_constant_threshold_and_normalization(self):
         image = np.full((3, 3), 5)
         np.testing.assert_array_equal(normalize(image), np.zeros_like(image))
@@ -90,6 +119,18 @@ class ImageProcessingTests(unittest.TestCase):
         circles_edges, _, circles = hough_circles(image, 8, 20, 3)
         self.assertEqual(circles_edges.shape, image.shape)
         self.assertIsInstance(circles, list)
+
+    def test_regions_are_separated_sorted_and_filtered(self):
+        mask = np.zeros((6, 6))
+        mask[0, 0] = mask[1, 1] = 1  # diagonal neighbours are separate regions
+        mask[3:6, 3:6] = 1
+        labels, regions = label_regions(mask)
+        self.assertEqual([area for _, area in regions], [9, 1, 1])
+        _, large = label_regions(mask, 2)
+        self.assertEqual(len(large), 1)
+        shown = region_image(np.ones((6, 6)), labels, regions[0][0], dim=0.25)
+        np.testing.assert_array_equal(shown[3:6, 3:6], 1.0)
+        self.assertEqual(shown[0, 0], 0.25)
 
     def test_new_image_operations(self):
         image = np.arange(64, dtype=float).reshape(8, 8) / 64

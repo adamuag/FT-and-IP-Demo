@@ -9,7 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && useradd --create-home --shell /usr/sbin/nologin appuser
 
-COPY app.py image_processing.py ./
+COPY app.py image_processing.py theory.py ./
 
 USER appuser
 

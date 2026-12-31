@@ -1,6 +1,6 @@
 # Image Processing Lab
 
-A Streamlit application for experimenting with Fourier filtering, animated wave decomposition, intensity transformations, and equivalent spatial and frequency-domain filters.
+A Streamlit application for experimenting with Fourier filtering, animated wave decomposition and convolution, Nyquist sampling and filtering, intensity transformations, and equivalent spatial and frequency-domain filters.
 
 ## Run
 
