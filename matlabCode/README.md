@@ -5,7 +5,7 @@
 ## Run
 
 ```matlab
-cd('h:\bak\FT and IP Demo\matlabCode')
+cd('/FT and IP Demo/matlabCode')
 runApp
 ```
 
@@ -33,7 +33,7 @@ PNG, JPEG, TIFF, BMP, MAT, and numeric or boolean NPY files are accepted. MAT fi
 ## Test
 
 ```matlab
-cd('h:\bak\FT and IP Demo\matlabCode')
+cd('/FT and IP Demo/matlabCode')
 run('testImageProcessing.m')
 results = runtests('ImageProcessingFunctionsTest')  % numerics and file loading
 results = runtests('ImageProcessingAppTest')        % UI; skipped without a display
